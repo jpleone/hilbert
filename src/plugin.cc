@@ -553,6 +553,11 @@ SharedWavefunction hilbert(SharedWavefunction ref_wfn, Options& options)
         std::shared_ptr<PolaritonicUHF> uhf (new PolaritonicUHF(ref_wfn,options));
         double energy = uhf->compute_energy();
 
+        if ( options["PROPERTY"].has_changed() && uhf->nirrep() == 1 ) {
+            std::shared_ptr<PolaritonicUTDDFT> response (new PolaritonicUTDDFT((std::shared_ptr<Wavefunction>)uhf,options,ref_wfn));
+            response->compute_properties();
+        }
+
         return (std::shared_ptr<Wavefunction>)uhf;
 
     }else if ( options.get_str("HILBERT_METHOD") == "POLARITONIC_ROHF") {
@@ -576,7 +581,7 @@ SharedWavefunction hilbert(SharedWavefunction ref_wfn, Options& options)
         double energy = uks->compute_energy();
 
         // response properties
-        if ( options["PROPERTY"].has_changed() ) {
+        if ( options["PROPERTY"].has_changed() && uks->nirrep() == 1 ) {
             std::shared_ptr<PolaritonicUTDDFT> utddft (new PolaritonicUTDDFT((std::shared_ptr<Wavefunction>)uks,options,ref_wfn));
             utddft->compute_properties();
         }

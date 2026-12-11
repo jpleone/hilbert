@@ -50,6 +50,7 @@ class PolaritonicUTDDFTHelper{
     ~PolaritonicUTDDFTHelper();
 
     void compute_polarizability(std::vector<double>X, std::vector<double>Y, double omega);
+    void compute_properties();
 
     std::vector<std::vector<double>> first_order_response(std::vector<std::shared_ptr<Matrix>> op_a, std::vector<std::shared_ptr<Matrix>> op_b, double omega);
 

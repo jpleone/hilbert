@@ -53,6 +53,7 @@ void export_HilbertHelper(py::module& m) {
     py::class_<PolaritonicUTDDFTHelper, std::shared_ptr<PolaritonicUTDDFTHelper> >(m, "CPHFHelper")
         .def(py::init<std::shared_ptr<Wavefunction>, Options &, std::shared_ptr<Wavefunction>>())
         .def("solve", &PolaritonicUTDDFTHelper::first_order_response)
+        .def("compute_properties", &PolaritonicUTDDFTHelper::compute_properties)
         .def("compute_polarizability", &PolaritonicUTDDFTHelper::compute_polarizability);
 
     // real space density
@@ -159,6 +160,10 @@ PolaritonicUTDDFTHelper::PolaritonicUTDDFTHelper(std::shared_ptr<Wavefunction> r
 
 PolaritonicUTDDFTHelper::~PolaritonicUTDDFTHelper()
 {
+}
+
+void PolaritonicUTDDFTHelper::compute_properties() {
+    utddft_->compute_properties();
 }
 
 void PolaritonicUTDDFTHelper::compute_polarizability(std::vector<double>X, std::vector<double>Y, double omega){
