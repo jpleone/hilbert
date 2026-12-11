@@ -323,6 +323,12 @@ def run_qed_scf_gradient(name, **kwargs):
         ref_wfn.Db().nph[irrep][:,:] = qed_wfn.Db().nph[irrep][:,:]
         ref_wfn.epsilon_a().nph[irrep][:] = qed_wfn.epsilon_a().nph[irrep][:]
         ref_wfn.epsilon_b().nph[irrep][:] = qed_wfn.epsilon_b().nph[irrep][:]
+        if reference == "rohf":
+            ref_wfn.Fa().nph[irrep][:, :] = qed_wfn.Fa().nph[irrep][:, :]
+            ref_wfn.Fb().nph[irrep][:, :] = qed_wfn.Fb().nph[irrep][:, :]
+
+    if reference == "rohf":
+        ref_wfn.semicanonicalize()
 
     #### call scfgrad for electron-only part of gradient ####
     gradient = psi4.core.scfgrad(ref_wfn)
