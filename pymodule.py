@@ -279,6 +279,12 @@ def run_qed_scf_gradient(name, **kwargs):
         else :
             ref_wfn = psi4.driver.scf_helper(name, **kwargs)
 
+    if lowername in ("qed-scf", "qed-dft"):
+        lowered_kwargs = _lower_cavity_symmetry_kwargs(kwargs, ref_wfn)
+        if lowered_kwargs is not None:
+            optstash.restore()
+            return _run_cavity_subgroup(run_qed_scf_gradient, name, lowered_kwargs, ref_wfn)
+
     scf_aux_basis = psi4.core.BasisSet.build(ref_wfn.molecule(), "DF_BASIS_SCF",
                                         psi4.core.get_option("SCF", "DF_BASIS_SCF"),
                                         "JKFIT", psi4.core.get_global_option('BASIS'),
