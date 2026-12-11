@@ -142,10 +142,9 @@ std::shared_ptr<Matrix> PolaritonicHF::OrbitalGradient(std::shared_ptr<Matrix> D
                                                        std::shared_ptr<Matrix> F,
                                                        std::shared_ptr<Matrix> Shalf) {
 
-    std::shared_ptr<Matrix> ShalfGradShalf(new Matrix("ST^{-1/2}(FDS - SDF)S^{-1/2}", nso_, nso_));
-
-    std::shared_ptr<Matrix> FDSmSDF(new Matrix("FDS-SDF", nso_, nso_));
-    std::shared_ptr<Matrix> DS(new Matrix("DS", nso_, nso_));
+    auto ShalfGradShalf = D->clone();
+    auto FDSmSDF = D->clone();
+    auto DS = D->clone();
 
     DS->gemm(false,false,1.0,D,S_,0.0);
     FDSmSDF->gemm(false,false,1.0,F,DS,0.0);
@@ -157,7 +156,7 @@ std::shared_ptr<Matrix> PolaritonicHF::OrbitalGradient(std::shared_ptr<Matrix> D
 
     SDF.reset();
 
-    std::shared_ptr<Matrix> ShalfGrad(new Matrix("ST^{-1/2}(FDS - SDF)", nso_, nso_));
+    auto ShalfGrad = D->clone();
     ShalfGrad->gemm(true,false,1.0,Shalf,FDSmSDF,0.0);
     FDSmSDF.reset();
 
@@ -211,8 +210,9 @@ void PolaritonicHF::initialize_cavity() {
 
         // do not use integrals; compute as mu_pr * mu_rq
         auto square_dipole = [](const std::shared_ptr<Matrix>& d1, const std::shared_ptr<Matrix>& d2) {
-            std::shared_ptr<Matrix> result(new Matrix(d1->nrow(),d2->ncol()));
-            result->gemm(false,false,1.0,d1,d2,1.0);
+            auto result = std::make_shared<Matrix>("dipole product", d1->rowspi(), d2->colspi(),
+                                                   d1->symmetry() ^ d2->symmetry());
+            result->gemm(false,false,1.0,d1,d2,0.0);
             return result;
         };
 
@@ -239,23 +239,37 @@ void PolaritonicHF::initialize_cavity() {
     double lambda_y = cavity_coupling_strength_[1] * sqrt(2.0 * cavity_frequency_);
     double lambda_z = cavity_coupling_strength_[2] * sqrt(2.0 * cavity_frequency_);
 
-    quadrupole_scaled_sum_ = (std::shared_ptr<Matrix>)(new Matrix(nso_,nso_));
+    const double lambda[3] = {lambda_x, lambda_y, lambda_z};
+    int cavity_irrep = -1;
+    int first_active_axis = -1;
+    for (int xyz = 0; xyz < 3; ++xyz) {
+        if (lambda[xyz] == 0.0) continue;
+        if (first_active_axis < 0) {
+            first_active_axis = xyz;
+            cavity_irrep = dipole_[xyz]->symmetry();
+        } else if (dipole_[xyz]->symmetry() != cavity_irrep) {
+            throw PsiException("Active cavity components belong to different irreps; lower the molecular symmetry.",
+                               __FILE__, __LINE__);
+        }
+    }
+
+    quadrupole_scaled_sum_ = Da_->clone();
     quadrupole_scaled_sum_->zero();
 
-    quadrupole_scaled_sum_->axpy(0.5 * lambda_x * lambda_x, quadrupole_[0]);
-    quadrupole_scaled_sum_->axpy(1.0 * lambda_x * lambda_y, quadrupole_[1]); // scaled by 2 for xy + yx
-    quadrupole_scaled_sum_->axpy(1.0 * lambda_x * lambda_z, quadrupole_[2]); // scaled by 2 for xz + zx
-    quadrupole_scaled_sum_->axpy(0.5 * lambda_y * lambda_y, quadrupole_[3]);
-    quadrupole_scaled_sum_->axpy(1.0 * lambda_y * lambda_z, quadrupole_[4]); // scaled by 2 for yz + zy
-    quadrupole_scaled_sum_->axpy(0.5 * lambda_z * lambda_z, quadrupole_[5]);
+    if (lambda_x != 0.0) quadrupole_scaled_sum_->axpy(0.5 * lambda_x * lambda_x, quadrupole_[0]);
+    if (lambda_x * lambda_y != 0.0) quadrupole_scaled_sum_->axpy(lambda_x * lambda_y, quadrupole_[1]);
+    if (lambda_x * lambda_z != 0.0) quadrupole_scaled_sum_->axpy(lambda_x * lambda_z, quadrupole_[2]);
+    if (lambda_y != 0.0) quadrupole_scaled_sum_->axpy(0.5 * lambda_y * lambda_y, quadrupole_[3]);
+    if (lambda_y * lambda_z != 0.0) quadrupole_scaled_sum_->axpy(lambda_y * lambda_z, quadrupole_[4]);
+    if (lambda_z != 0.0) quadrupole_scaled_sum_->axpy(0.5 * lambda_z * lambda_z, quadrupole_[5]);
 
     // for two-electron part of 1/2 (lambda.d)^2 (1/2 picked up in rhf.cc)
 
-    dipole_scaled_sum_ = (std::shared_ptr<Matrix>)(new Matrix(nso_,nso_));
+    dipole_scaled_sum_ = first_active_axis < 0 ? Da_->clone() : dipole_[first_active_axis]->clone();
     dipole_scaled_sum_->zero();
-    dipole_scaled_sum_->axpy(lambda_x, dipole_[0]);
-    dipole_scaled_sum_->axpy(lambda_y, dipole_[1]);
-    dipole_scaled_sum_->axpy(lambda_z, dipole_[2]);
+    if (lambda_x != 0.0) dipole_scaled_sum_->axpy(lambda_x, dipole_[0]);
+    if (lambda_y != 0.0) dipole_scaled_sum_->axpy(lambda_y, dipole_[1]);
+    if (lambda_z != 0.0) dipole_scaled_sum_->axpy(lambda_z, dipole_[2]);
 
 /*
     // e-(n-<d>) contribution 0.5 * 2 (lambda . de) ( lambda . (dn - <d>) )
@@ -308,18 +322,21 @@ void PolaritonicHF::update_cavity_terms(){
 
     // evaluate the electronic contribute to the molecule's dipole moment
 
-    e_dip_x_ = C_DDOT(nso_*nso_,&(Da_->pointer())[0][0],1,&(dipole_[0]->pointer())[0][0],1); 
-    e_dip_y_ = C_DDOT(nso_*nso_,&(Da_->pointer())[0][0],1,&(dipole_[1]->pointer())[0][0],1); 
-    e_dip_z_ = C_DDOT(nso_*nso_,&(Da_->pointer())[0][0],1,&(dipole_[2]->pointer())[0][0],1);
+    auto expectation = [](const std::shared_ptr<Matrix>& D, const std::shared_ptr<Matrix>& op) {
+        return D->symmetry() == op->symmetry() ? D->vector_dot(op) : 0.0;
+    };
+    e_dip_x_ = expectation(Da_, dipole_[0]);
+    e_dip_y_ = expectation(Da_, dipole_[1]);
+    e_dip_z_ = expectation(Da_, dipole_[2]);
 
     if ( same_a_b_dens_ ) {
         e_dip_x_ *= 2.0;
         e_dip_y_ *= 2.0;
         e_dip_z_ *= 2.0;
     }else {
-        e_dip_x_ += C_DDOT(nso_*nso_,&(Db_->pointer())[0][0],1,&(dipole_[0]->pointer())[0][0],1); 
-        e_dip_y_ += C_DDOT(nso_*nso_,&(Db_->pointer())[0][0],1,&(dipole_[1]->pointer())[0][0],1); 
-        e_dip_z_ += C_DDOT(nso_*nso_,&(Db_->pointer())[0][0],1,&(dipole_[2]->pointer())[0][0],1);
+        e_dip_x_ += expectation(Db_, dipole_[0]);
+        e_dip_y_ += expectation(Db_, dipole_[1]);
+        e_dip_z_ += expectation(Db_, dipole_[2]);
     }
 
     // evaluate the total dipole moment:
@@ -335,11 +352,7 @@ void PolaritonicHF::update_cavity_terms(){
     double lambda_z = cavity_coupling_strength_[2] * sqrt(2.0 * cavity_frequency_);
 
     // e contribution: lambda . de
-    std::shared_ptr<Matrix> el_dipdot (new Matrix(nso_,nso_));
-    el_dipdot->zero();
-    el_dipdot->axpy(lambda_x,dipole_[0]);
-    el_dipdot->axpy(lambda_y,dipole_[1]);
-    el_dipdot->axpy(lambda_z,dipole_[2]);
+    auto el_dipdot = dipole_scaled_sum_->clone();
 
     // n contribution: lambda . dn
     // 
@@ -358,8 +371,7 @@ void PolaritonicHF::update_cavity_terms(){
     }
 
     // e-(n-<d>) contribution 0.5 * 2 (lambda . de) ( lambda . (dn - <d>) )
-    scaled_e_n_dipole_squared_ = (std::shared_ptr<Matrix>)(new Matrix(nso_,nso_));
-    scaled_e_n_dipole_squared_->copy(el_dipdot);
+    scaled_e_n_dipole_squared_ = el_dipdot->clone();
     scaled_e_n_dipole_squared_->scale(nuc_dipdot);
 
     // constant terms:  0.5 ( lambda . dn ) ^2 
@@ -405,28 +417,21 @@ void PolaritonicHF::evaluate_dipole_self_energy() {
         }
 
         // two-electron part of <mu^2> is just the exchange contribution
-        std::shared_ptr<Matrix> dipole_Ka (new Matrix(nso_,nso_));
-        std::shared_ptr<Matrix> dipole_Kb (new Matrix(nso_,nso_));
+        auto dipole_Ka = Da_->clone();
+        auto dipole_Kb = Db_->clone();
 
         dipole_Ka->zero();
         dipole_Kb->zero();
 
-        // Kpq += mu_pr * mu_qs * Drs
-        double ** dp  = dipole_scaled_sum_->pointer();
-        double ** dap = Da_->pointer();
-        double ** dbp = Db_->pointer();
-        double ** kap = dipole_Ka->pointer();
-        double ** kbp = dipole_Kb->pointer();
-
-        std::shared_ptr<Matrix> tmp (new Matrix(nso_,nso_));
-        double ** tp = tmp->pointer();
-
-        C_DGEMM('n','n',nso_,nso_,nso_,1.0,&(dp[0][0]),nso_,&(dap[0][0]),nso_,0.0,&(tp[0][0]),nso_);
-        C_DGEMM('n','t',nso_,nso_,nso_,1.0,&(tp[0][0]),nso_,&(dp[0][0]),nso_,0.0,&(kap[0][0]),nso_);
+        auto tmp = std::make_shared<Matrix>("dipole density", dipole_scaled_sum_->rowspi(),
+                                            Da_->colspi(),
+                                            dipole_scaled_sum_->symmetry() ^ Da_->symmetry());
+        tmp->gemm(false, false, 1.0, dipole_scaled_sum_, Da_, 0.0);
+        dipole_Ka->gemm(false, true, 1.0, tmp, dipole_scaled_sum_, 0.0);
 
         if ( !same_a_b_dens_ ) {
-            C_DGEMM('n','n',nso_,nso_,nso_,1.0,&(dp[0][0]),nso_,&(dbp[0][0]),nso_,0.0,&(tp[0][0]),nso_);
-            C_DGEMM('n','t',nso_,nso_,nso_,1.0,&(tp[0][0]),nso_,&(dp[0][0]),nso_,0.0,&(kbp[0][0]),nso_);
+            tmp->gemm(false, false, 1.0, dipole_scaled_sum_, Db_, 0.0);
+            dipole_Kb->gemm(false, true, 1.0, tmp, dipole_scaled_sum_, 0.0);
         }
 
         two_electron -= 0.5 * Da_->vector_dot(dipole_Ka);
@@ -508,6 +513,60 @@ void PolaritonicHF::evaluate_dipole_self_energy() {
  *
 */
 void PolaritonicHF::evaluate_dipole_variance() {
+
+    if (nirrep_ > 1) {
+        auto expectation = [](const std::shared_ptr<Matrix>& D, const std::shared_ptr<Matrix>& op) {
+            return D->symmetry() == op->symmetry() ? D->vector_dot(op) : 0.0;
+        };
+        auto spin_sum = [&](const std::shared_ptr<Matrix>& op) {
+            double value = expectation(Da_, op);
+            return same_a_b_dens_ ? 2.0 * value : value + expectation(Db_, op);
+        };
+        auto exchange = [&](const std::shared_ptr<Matrix>& left,
+                            const std::shared_ptr<Matrix>& right,
+                            const std::shared_ptr<Matrix>& density) {
+            if ((left->symmetry() ^ right->symmetry()) != density->symmetry()) return 0.0;
+            auto tmp = std::make_shared<Matrix>("dipole density", left->rowspi(), density->colspi(),
+                                                left->symmetry() ^ density->symmetry());
+            tmp->gemm(false, false, 1.0, left, density, 0.0);
+            auto product = density->clone();
+            product->gemm(false, true, 1.0, tmp, right, 0.0);
+            return -0.5 * density->vector_dot(product);
+        };
+        auto spin_exchange = [&](const std::shared_ptr<Matrix>& left,
+                                 const std::shared_ptr<Matrix>& right) {
+            double value = exchange(left, right, Da_);
+            return same_a_b_dens_ ? 2.0 * value : value + exchange(left, right, Db_);
+        };
+
+        const double dipole_mo[3] = {spin_sum(dipole_[0]), spin_sum(dipole_[1]), spin_sum(dipole_[2])};
+        double one[6];
+        double two[6];
+        const int left[6] = {0, 0, 0, 1, 1, 2};
+        const int right[6] = {0, 1, 2, 1, 2, 2};
+        const double factor[6] = {1.0, 2.0, 2.0, 1.0, 2.0, 1.0};
+        for (int component = 0; component < 6; ++component) {
+            one[component] = -factor[component] * spin_sum(quadrupole_[component]);
+            two[component] = 2.0 * spin_exchange(dipole_[left[component]], dipole_[right[component]]);
+        }
+
+        outfile->Printf("\n    ==> dipole integrals <== \n\n");
+        outfile->Printf("    <mu_x> = %20.12lf\n", dipole_mo[0]);
+        outfile->Printf("    <mu_y> = %20.12lf\n", dipole_mo[1]);
+        outfile->Printf("    <mu_z> = %20.12lf\n", dipole_mo[2]);
+        const char* label[6] = {"xx", "xy", "xz", "yy", "yz", "zz"};
+        outfile->Printf("\n    ==> dipole variance: ( <mu_e^2> - <mu_e>^2 ) <== \n\n");
+        for (int component = 0; component < 6; ++component)
+            outfile->Printf("    one electron (%s): %20.12lf\n", label[component], one[component]);
+        outfile->Printf("\n");
+        for (int component = 0; component < 6; ++component)
+            outfile->Printf("    two electron (%s): %20.12lf\n", label[component], two[component]);
+        outfile->Printf("\n");
+        for (int component = 0; component < 6; ++component)
+            outfile->Printf("    total (%s):        %20.12lf\n", label[component], one[component] + two[component]);
+        outfile->Printf("\n");
+        return;
+    }
 
     // evaluate the dipole moment integrals in the molecular basis
 
