@@ -306,14 +306,6 @@ def run_qed_scf_gradient(name, **kwargs):
     # Please note that setting the reference wavefunction in this way is ONLY for plugins
     qed_wfn = psi4.core.plugin('hilbert.so', ref_wfn)
 
-    # check if reference wave function is restricted
-    if ("rks" in lowername or "rhf" in lowername or "rohf" in lowername):
-        # copy alpha quantities to beta quantities in polaritonic wave function
-        for irrep in range (0,ref_wfn.Cb().nirrep()):
-            qed_wfn.Cb().nph[irrep][:,:] = qed_wfn.Ca().nph[irrep][:,:]
-            qed_wfn.Db().nph[irrep][:,:] = qed_wfn.Da().nph[irrep][:,:]
-            qed_wfn.epsilon_b().nph[irrep][:] = qed_wfn.epsilon_a().nph[irrep][:]
-
     # gradient of photon-free hamiltonian
 
     # some quantities aren't set correctly in hilbert's wave functions, so we can't call
@@ -338,12 +330,12 @@ def run_qed_scf_gradient(name, **kwargs):
     #### dipole self energy portion of gradient ####
 
     # OPDM
-    Da = np.asarray(qed_wfn.Da())
-    Db = np.asarray(qed_wfn.Db())
+    Da = np.asarray(qed_wfn.Da_subset("AO"))
+    Db = np.asarray(qed_wfn.Db_subset("AO"))
 
     # dipole integrals
     mints = psi4.core.MintsHelper(ref_wfn.basisset())
-    dipole = mints.so_dipole()
+    dipole = mints.ao_dipole()
 
     # dress dipole integrals with lambda
     g = psi4.core.get_option("HILBERT","CAVITY_COUPLING_STRENGTH")
