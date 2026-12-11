@@ -590,18 +590,16 @@ double PolaritonicRKS::build_cavity_hamiltonian(){
 
     // Evaluate the electronic contribute to the molecule's dipole moment
 
-    double e_dip_x = C_DDOT(nso_*nso_,&(Da_->pointer())[0][0],1,&(dipole_[0]->pointer())[0][0],1); 
-    double e_dip_y = C_DDOT(nso_*nso_,&(Da_->pointer())[0][0],1,&(dipole_[1]->pointer())[0][0],1); 
-    double e_dip_z = C_DDOT(nso_*nso_,&(Da_->pointer())[0][0],1,&(dipole_[2]->pointer())[0][0],1);
-    if ( same_a_b_dens_ ) {
-        e_dip_x *= 2.0;
-        e_dip_y *= 2.0;
-        e_dip_z *= 2.0;
-    }else {
-        e_dip_x += C_DDOT(nso_*nso_,&(Db_->pointer())[0][0],1,&(dipole_[0]->pointer())[0][0],1); 
-        e_dip_y += C_DDOT(nso_*nso_,&(Db_->pointer())[0][0],1,&(dipole_[1]->pointer())[0][0],1); 
-        e_dip_z += C_DDOT(nso_*nso_,&(Db_->pointer())[0][0],1,&(dipole_[2]->pointer())[0][0],1);
-    }
+    auto expectation = [](const std::shared_ptr<Matrix>& D, const std::shared_ptr<Matrix>& op) {
+        return D->symmetry() == op->symmetry() ? D->vector_dot(op) : 0.0;
+    };
+    auto electronic_dipole = [&](const std::shared_ptr<Matrix>& op) {
+        double alpha = expectation(Da_, op);
+        return same_a_b_dens_ ? 2.0 * alpha : alpha + expectation(Db_, op);
+    };
+    double e_dip_x = electronic_dipole(dipole_[0]);
+    double e_dip_y = electronic_dipole(dipole_[1]);
+    double e_dip_z = electronic_dipole(dipole_[2]);
 
     // Build the molecule->cavity interaction Hamiltonian operator 
     // in the basis of photon number states ( n_photon_states_ )
