@@ -87,6 +87,49 @@ def init_cc_cavity(name, **kwargs):
         ta_finalize()
 
 
+def _lower_cavity_symmetry_kwargs(kwargs, reference):
+    """Rebuild in the largest cavity-compatible subgroup of the input group."""
+    if reference.nirrep() == 1:
+        return None
+    from .hilbert import cavity_subgroup
+    coupling = np.asarray(
+        psi4.core.get_option("HILBERT", "CAVITY_COUPLING_STRENGTH"), dtype=float
+    )
+    frequency = psi4.core.get_option("HILBERT", "CAVITY_FREQUENCY")
+    if not np.isfinite(frequency) or frequency < 0:
+        raise ValueError("Cavity frequency must be finite and nonnegative")
+    parent = reference.molecule().point_group()
+    selected = cavity_subgroup(parent, coupling * np.sqrt(2.0 * frequency))
+    if selected == parent.full_name():
+        return None
+    molecule = reference.molecule().clone()
+    molecule.fix_orientation(True)
+    molecule.fix_com(True)
+    molecule.reset_point_group(selected)
+    molecule.update_geometry()
+    lowered = dict(kwargs)
+    lowered.pop("ref_wfn", None)
+    lowered["molecule"] = molecule
+    psi4.core.print_out(
+        f"\n  Cavity symmetry: {parent.full_name()} -> {selected}. "
+        "Rebuilding the reference in the compatible subgroup.\n"
+    )
+    return lowered
+
+
+def _run_cavity_subgroup(driver, name, kwargs, reference):
+    """Preserve explicit occupation-array symmetry across a subgroup rebuild."""
+    stash = p4util.OptionsState(["SCF", "PARENT_SYMMETRY"])
+    try:
+        if (not psi4.core.get_option("SCF", "PARENT_SYMMETRY")
+                and any(psi4.core.has_option_changed("SCF", key) for key in ("DOCC", "SOCC"))):
+            psi4.core.set_local_option("SCF", "PARENT_SYMMETRY",
+                                       reference.molecule().point_group().full_name())
+        return driver(name, **kwargs)
+    finally:
+        stash.restore()
+
+
 def run_qed_scf(name, **kwargs):
     r"""Function encoding sequence of PSI module and plugin calls so that
     qed-scf can be called via :py:func:`~driver.energy`. For post-scf plugins.
@@ -140,6 +183,12 @@ def run_qed_scf(name, **kwargs):
             en, ref_wfn = psi4.driver.energy(func, **kwargs, return_wfn=True)
         else :
             ref_wfn = psi4.driver.scf_helper(name, **kwargs)
+
+    if lowername in ("qed-scf", "qed-dft"):
+        lowered_kwargs = _lower_cavity_symmetry_kwargs(kwargs, ref_wfn)
+        if lowered_kwargs is not None:
+            optstash.restore()
+            return _run_cavity_subgroup(run_qed_scf, name, lowered_kwargs, ref_wfn)
 
     scf_aux_basis = psi4.core.BasisSet.build(ref_wfn.molecule(), "DF_BASIS_SCF",
                                         psi4.core.get_option("SCF", "DF_BASIS_SCF"),

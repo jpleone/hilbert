@@ -38,6 +38,7 @@
 #include <misc/real_space_density.h>
 #include <polaritonic_scf/uks.h>
 #include <polaritonic_scf/utddft.h>
+#include <polaritonic_scf/cavity_symmetry.h>
 
 using namespace psi;
 
@@ -146,6 +147,7 @@ void export_HilbertHelper(py::module& m) {
 PYBIND11_MODULE(hilbert, m) {
     m.doc() = "Python API of Hilbert";
     export_HilbertHelper(m);
+    export_cavity_symmetry(m);
 }
 
 
