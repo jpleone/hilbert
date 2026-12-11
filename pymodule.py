@@ -130,6 +130,42 @@ def _run_cavity_subgroup(driver, name, kwargs, reference):
         stash.restore()
 
 
+def _static_property_response(reference, qed):
+    """Evaluate static dipole response from a converged symmetry-blocked QED state."""
+    if psi4.core.get_option('HILBERT', 'PROPERTY') != 'POLARIZABILITY':
+        raise ValidationError('Symmetry response currently supports static POLARIZABILITY only')
+    omega = psi4.core.get_global_option('OMEGA')
+    if any(float(value) != 0.0 for value in omega):
+        raise ValidationError('Symmetry response currently supports zero frequency only')
+
+    for irrep in range(reference.nirrep()):
+        for name in ('Ca', 'Cb', 'Da', 'Db'):
+            getattr(reference, name)().nph[irrep][:, :] = getattr(qed, name)().nph[irrep][:, :]
+        for name in ('epsilon_a', 'epsilon_b'):
+            getattr(reference, name)().nph[irrep][:] = getattr(qed, name)().nph[irrep][:]
+
+    molecule = reference.molecule().clone()
+    molecule.reset_point_group('c1')
+    molecule.fix_orientation(True)
+    molecule.fix_com(True)
+    molecule.update_geometry()
+    basis = psi4.core.BasisSet.build(
+        molecule, 'ORBITAL', psi4.core.get_global_option('BASIS'),
+        puream=reference.basisset().has_puream())
+    response = reference.c1_deep_copy(basis)
+    if psi4.core.get_option('SCF', 'SCF_TYPE').upper() == 'DF':
+        auxiliary = psi4.core.BasisSet.build(
+            molecule, 'DF_BASIS_SCF', psi4.core.get_option('SCF', 'DF_BASIS_SCF'),
+            'JKFIT', psi4.core.get_global_option('BASIS'),
+            puream=reference.basisset().has_puream())
+        response.set_basisset('DF_BASIS_SCF', auxiliary)
+    psi4.core.print_out('\n  Static dipole response: C1 representation of the converged QED state.\n')
+    from .hilbert import CPHFHelper
+    options = psi4.core.get_options()
+    options.set_current_module('HILBERT')
+    CPHFHelper(response, options, response).compute_properties()
+
+
 def run_qed_scf(name, **kwargs):
     r"""Function encoding sequence of PSI module and plugin calls so that
     qed-scf can be called via :py:func:`~driver.energy`. For post-scf plugins.
@@ -210,6 +246,11 @@ def run_qed_scf(name, **kwargs):
     # Call the Psi4 plugin
     # Please note that setting the reference wavefunction in this way is ONLY for plugins
     rhf_wfn = psi4.core.plugin('hilbert.so', ref_wfn)
+
+    if (rhf_wfn.nirrep() > 1
+            and psi4.core.get_option('HILBERT', 'HILBERT_METHOD') in ('POLARITONIC_UHF', 'POLARITONIC_UKS')
+            and psi4.core.has_option_changed('HILBERT', 'PROPERTY')):
+        _static_property_response(ref_wfn, rhf_wfn)
 
     optstash.restore()
 
