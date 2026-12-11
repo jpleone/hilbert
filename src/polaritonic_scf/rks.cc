@@ -49,6 +49,46 @@
 
 #include "rks.h"
 
+#include <algorithm>
+#include <vector>
+
+namespace {
+size_t matrix_storage(const std::shared_ptr<psi::Matrix>& matrix) {
+    size_t size = 0;
+    for (int h = 0; h < matrix->nirrep(); ++h)
+        size += static_cast<size_t>(matrix->rowspi()[h]) * matrix->colspi()[h ^ matrix->symmetry()];
+    return size;
+}
+std::vector<double> pack_matrix(const std::shared_ptr<psi::Matrix>& matrix) {
+    std::vector<double> packed(matrix_storage(matrix));
+    size_t offset = 0;
+    for (int h = 0; h < matrix->nirrep(); ++h) {
+        size_t size = static_cast<size_t>(matrix->rowspi()[h]) * matrix->colspi()[h ^ matrix->symmetry()];
+        if (size) std::copy(matrix->pointer(h)[0], matrix->pointer(h)[0] + size, packed.begin() + offset);
+        offset += size;
+    }
+    return packed;
+}
+void unpack_matrix(const std::vector<double>& packed, const std::shared_ptr<psi::Matrix>& matrix) {
+    size_t offset = 0;
+    for (int h = 0; h < matrix->nirrep(); ++h) {
+        size_t size = static_cast<size_t>(matrix->rowspi()[h]) * matrix->colspi()[h ^ matrix->symmetry()];
+        if (size) std::copy(packed.begin() + offset, packed.begin() + offset + size, matrix->pointer(h)[0]);
+        offset += size;
+    }
+}
+std::shared_ptr<psi::Matrix> occupied_orbitals(const std::shared_ptr<psi::Matrix>& C,
+                                               const psi::Dimension& occupied) {
+    auto result = std::make_shared<psi::Matrix>("Occupied orbitals", C->rowspi(), occupied);
+    for (int h = 0; h < C->nirrep(); ++h) {
+        if (occupied[h] == 0) continue;
+        for (int row = 0; row < C->rowspi()[h]; ++row)
+            std::copy(C->pointer(h)[row], C->pointer(h)[row] + occupied[h], result->pointer(h)[row]);
+    }
+    return result;
+}
+}
+
 namespace hilbert{ 
 
 PolaritonicRKS::PolaritonicRKS(std::shared_ptr<Wavefunction> reference_wavefunction, Options& options_):
@@ -75,13 +115,8 @@ void PolaritonicRKS::common_init() {
         throw PsiException("invalid SCF_TYPE for qed-rks",__FILE__,__LINE__);
     }
 
-    // ensure running in c1 symmetry
-    if ( reference_wavefunction_->nirrep() > 1 ) {
-        throw PsiException("qed-rks only works with c1 symmetry for now.",__FILE__,__LINE__);
-    }
-
     // SO-basis xc potential matrices
-    Va_ = std::shared_ptr<Matrix>(new Matrix(nso_,nso_));
+    Va_ = Da_->clone();
 
     same_a_b_orbs_ = true;
     same_a_b_dens_ = true;
@@ -202,22 +237,11 @@ double PolaritonicRKS::compute_energy() {
     outfile->Printf("\n");
 
     // allocate memory for eigenvectors and eigenvalues of the overlap matrix
-    std::shared_ptr<Matrix> Sevec ( new Matrix(nso_,nso_) );
-    std::shared_ptr<Vector> Seval ( new Vector(nso_) );
-
-    // build S^(-1/2) symmetric orthogonalization matrix
-    S_->diagonalize(Sevec,Seval);
-
-    std::shared_ptr<Matrix> Shalf = (std::shared_ptr<Matrix>)( new Matrix(nso_,nso_) );
-    for (int mu = 0; mu < nso_; mu++) {
-        Shalf->pointer()[mu][mu] = 1.0 / sqrt(Seval->pointer()[mu]);
-    }
-
-    // transform Seval back to nonorthogonal basis
-    Shalf->back_transform(Sevec);
+    auto Shalf = S_->clone();
+    Shalf->power(-0.5);
 
     // allocate memory for F' and its eigenvectors and eigenvalues
-    std::shared_ptr<Matrix> Fevec_a ( new Matrix(nso_,nso_) );
+    auto Fevec_a = Fa_->clone();
     std::shared_ptr<Matrix> Fprime_a ( new Matrix(Fa_) );
 
 /*
@@ -269,7 +293,7 @@ double PolaritonicRKS::compute_energy() {
     outfile->Printf("         RMS |[F,P]| ");
     outfile->Printf("\n");
 
-    std::shared_ptr<DIIS> diis (new DIIS(nso_*nso_));
+    std::shared_ptr<DIIS> diis (new DIIS(matrix_storage(Fprime_a)));
 
     int iter = 0;
     do {
@@ -280,14 +304,7 @@ double PolaritonicRKS::compute_energy() {
         e_last = energy_;
 
         // grab occupied orbitals (the first nalpha)
-        std::shared_ptr<Matrix> myCa (new Matrix(Ca_) );
-        myCa->zero();
-
-        for (int mu = 0; mu < nso_; mu++) {
-            for (int i = 0; i < nalpha_; i++) {
-                myCa->pointer()[mu][i] = Ca_->pointer()[mu][i];
-            }
-        }
+        auto myCa = occupied_orbitals(Ca_, nalphapi_);
 
         // push occupied orbitals onto JK object
         std::vector< std::shared_ptr<Matrix> >& C_left  = jk->C_left();
@@ -302,7 +319,7 @@ double PolaritonicRKS::compute_energy() {
         Fa_->add(jk->J()[0]);
 
         // Construct density from C
-        C_DGEMM('n','t',nso_,nso_,nalpha_,1.0,&(Ca_->pointer()[0][0]),nso_,&(Ca_->pointer()[0][0]),nso_,0.0,&(Da_->pointer()[0][0]),nso_);
+        Da_->gemm(false, true, 1.0, myCa, myCa, 0.0);
 
         if (functional->needs_xc()) {
 
@@ -332,10 +349,10 @@ double PolaritonicRKS::compute_energy() {
         }
 
         std::shared_ptr<Matrix> oei (new Matrix(h));
-        std::shared_ptr<Matrix> dipole_Ja (new Matrix(nso_,nso_));
-        std::shared_ptr<Matrix> dipole_Jb (new Matrix(nso_,nso_));
-        std::shared_ptr<Matrix> dipole_Ka (new Matrix(nso_,nso_));
-        std::shared_ptr<Matrix> dipole_Kb (new Matrix(nso_,nso_));
+        auto dipole_Ja = Da_->clone();
+        auto dipole_Jb = Da_->clone();
+        auto dipole_Ka = Da_->clone();
+        auto dipole_Kb = Da_->clone();
 
         dipole_Ja->zero();
         dipole_Ka->zero();
@@ -363,28 +380,26 @@ double PolaritonicRKS::compute_energy() {
             if ( options_.get_bool("QED_USE_RELAXED_ORBITALS") ) {
 
                 // e-n term 
-                oei->axpy(1.0,scaled_e_n_dipole_squared_);
+                if (oei->symmetry() == scaled_e_n_dipole_squared_->symmetry())
+                    oei->axpy(1.0,scaled_e_n_dipole_squared_);
 
                 // one-electron part of e-e term 
                 oei->axpy(-1.0,quadrupole_scaled_sum_);
 
                 // two-electron part of e-e term (J)
-                double scaled_mu_a = Da_->vector_dot(dipole_scaled_sum_);
+                double scaled_mu_a = Da_->symmetry() == dipole_scaled_sum_->symmetry()
+                                             ? Da_->vector_dot(dipole_scaled_sum_) : 0.0;
 
-                dipole_Ja->axpy(scaled_mu_a,dipole_scaled_sum_);
+                if (scaled_mu_a != 0.0) dipole_Ja->axpy(scaled_mu_a,dipole_scaled_sum_);
 
                 // two-electron part of e-e term (K)
 
                 // Kpq += mu_pr * mu_qs * Drs
-                double ** dp  = dipole_scaled_sum_->pointer();
-                double ** dap = Da_->pointer();
-                double ** kap = dipole_Ka->pointer();
-
-                std::shared_ptr<Matrix> tmp (new Matrix(nso_,nso_));
-                double ** tp = tmp->pointer();
-
-                C_DGEMM('n','n',nso_,nso_,nso_,1.0,&(dp[0][0]),nso_,&(dap[0][0]),nso_,0.0,&(tp[0][0]),nso_);
-                C_DGEMM('n','t',nso_,nso_,nso_,1.0,&(tp[0][0]),nso_,&(dp[0][0]),nso_,0.0,&(kap[0][0]),nso_);
+                auto tmp = std::make_shared<Matrix>("dipole density", dipole_scaled_sum_->rowspi(),
+                                                    Da_->colspi(),
+                                                    dipole_scaled_sum_->symmetry() ^ Da_->symmetry());
+                tmp->gemm(false, false, 1.0, dipole_scaled_sum_, Da_, 0.0);
+                dipole_Ka->gemm(false, true, 1.0, tmp, dipole_scaled_sum_, 0.0);
 
                 Fa_->add(dipole_Ja);
                 Fa_->add(dipole_Ja);
@@ -478,9 +493,12 @@ double PolaritonicRKS::compute_energy() {
         gnorm_a = grad_a->rms();
 
         // DIIS extrapolation
-        diis->WriteVector(&(Fprime_a->pointer()[0][0]));
-        diis->WriteErrorVector(&(grad_a->pointer()[0][0]));
-        diis->Extrapolate(&(Fprime_a->pointer()[0][0]));
+        auto packed_f = pack_matrix(Fprime_a);
+        auto packed_g = pack_matrix(grad_a);
+        diis->WriteVector(packed_f.data());
+        diis->WriteErrorVector(packed_g.data());
+        diis->Extrapolate(packed_f.data());
+        unpack_matrix(packed_f, Fprime_a);
 
         // Diagonalize F' to obtain C'
         Fprime_a->diagonalize(Fevec_a,epsilon_a_,ascending);
