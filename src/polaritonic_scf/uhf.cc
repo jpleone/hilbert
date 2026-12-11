@@ -44,6 +44,49 @@
 
 #include "uhf.h"
 
+#include <algorithm>
+#include <vector>
+
+namespace {
+size_t matrix_storage(const std::shared_ptr<psi::Matrix>& matrix) {
+    size_t size = 0;
+    for (int h = 0; h < matrix->nirrep(); ++h)
+        size += static_cast<size_t>(matrix->rowspi()[h]) * matrix->colspi()[h ^ matrix->symmetry()];
+    return size;
+}
+
+std::vector<double> pack_matrix(const std::shared_ptr<psi::Matrix>& matrix) {
+    std::vector<double> packed(matrix_storage(matrix));
+    size_t offset = 0;
+    for (int h = 0; h < matrix->nirrep(); ++h) {
+        size_t size = static_cast<size_t>(matrix->rowspi()[h]) * matrix->colspi()[h ^ matrix->symmetry()];
+        if (size) std::copy(matrix->pointer(h)[0], matrix->pointer(h)[0] + size, packed.begin() + offset);
+        offset += size;
+    }
+    return packed;
+}
+
+void unpack_matrix(const std::vector<double>& packed, const std::shared_ptr<psi::Matrix>& matrix) {
+    size_t offset = 0;
+    for (int h = 0; h < matrix->nirrep(); ++h) {
+        size_t size = static_cast<size_t>(matrix->rowspi()[h]) * matrix->colspi()[h ^ matrix->symmetry()];
+        if (size) std::copy(packed.begin() + offset, packed.begin() + offset + size, matrix->pointer(h)[0]);
+        offset += size;
+    }
+}
+
+std::shared_ptr<psi::Matrix> occupied_orbitals(const std::shared_ptr<psi::Matrix>& C,
+                                               const psi::Dimension& occupied) {
+    auto result = std::make_shared<psi::Matrix>("Occupied orbitals", C->rowspi(), occupied);
+    for (int h = 0; h < C->nirrep(); ++h) {
+        if (occupied[h] == 0) continue;
+        for (int row = 0; row < C->rowspi()[h]; ++row)
+            std::copy(C->pointer(h)[row], C->pointer(h)[row] + occupied[h], result->pointer(h)[row]);
+    }
+    return result;
+}
+}
+
 namespace hilbert{ 
 
 PolaritonicUHF::PolaritonicUHF(std::shared_ptr<Wavefunction> reference_wavefunction, Options& options_):
@@ -71,11 +114,6 @@ void PolaritonicUHF::common_init() {
     // check SCF type
     if ( options_.get_str("SCF_TYPE") != "DF" && options_.get_str("SCF_TYPE") != "CD" && options_.get_str("SCF_TYPE") != "PK") {
         throw PsiException("invalid SCF_TYPE for qed-uhf",__FILE__,__LINE__);
-    }
-
-    // ensure running in c1 symmetry
-    if ( reference_wavefunction_->nirrep() > 1 ) {
-        throw PsiException("qed-uhf only works with c1 symmetry for now.",__FILE__,__LINE__);
     }
 
     // this code only works in the coheren-state basis
@@ -165,23 +203,25 @@ double PolaritonicUHF::compute_energy() {
 
 
     // allocate memory for eigenvectors and eigenvalues of the overlap matrix
-    std::shared_ptr<Matrix> Sevec ( new Matrix(nso_,nso_) );
-    std::shared_ptr<Vector> Seval ( new Vector(nso_) );
+    auto Sevec = S_->clone();
+    auto Seval = std::make_shared<Vector>(nsopi_);
 
     // build S^(-1/2) symmetric orthogonalization matrix
     S_->diagonalize(Sevec,Seval);
 
-    std::shared_ptr<Matrix> Shalf = (std::shared_ptr<Matrix>)( new Matrix(nso_,nso_) );
-    for (int mu = 0; mu < nso_; mu++) {
-        Shalf->pointer()[mu][mu] = 1.0 / sqrt(Seval->pointer()[mu]);
+    auto Shalf = S_->clone();
+    Shalf->zero();
+    for (int hsym = 0; hsym < nirrep_; ++hsym) {
+        for (int mu = 0; mu < nsopi_[hsym]; mu++)
+            Shalf->pointer(hsym)[mu][mu] = 1.0 / sqrt(Seval->get(hsym, mu));
     }
 
     // transform Seval back to nonorthogonal basis
     Shalf->back_transform(Sevec);
 
     // allocate memory for F' and its eigenvectors and eigenvalues
-    std::shared_ptr<Matrix> Fevec_a ( new Matrix(nso_,nso_) );
-    std::shared_ptr<Matrix> Fevec_b ( new Matrix(nso_,nso_) );
+    auto Fevec_a = Fa_->clone();
+    auto Fevec_b = Fb_->clone();
     std::shared_ptr<Matrix> Fprime_a ( new Matrix(Fa_) );
     std::shared_ptr<Matrix> Fprime_b ( new Matrix(Fb_) );
 
@@ -249,7 +289,8 @@ double PolaritonicUHF::compute_energy() {
     outfile->Printf("         RMS |[F,P]| ");
     outfile->Printf("\n");
 
-    std::shared_ptr<DIIS> diis (new DIIS(2*nso_*nso_));
+    const size_t diis_block_size = matrix_storage(Fprime_a);
+    std::shared_ptr<DIIS> diis (new DIIS(2 * diis_block_size));
 
     int iter = 0;
     do {
@@ -257,21 +298,8 @@ double PolaritonicUHF::compute_energy() {
         e_last = energy_;
 
         // grab occupied orbitals (the first nalpha)
-        std::shared_ptr<Matrix> myCa (new Matrix(Ca_) );
-        myCa->zero();
-
-        // grab occupied orbitals (the first nbeta)
-        std::shared_ptr<Matrix> myCb (new Matrix(Cb_) );
-        myCb->zero();
-
-        for (int mu = 0; mu < nso_; mu++) {
-            for (int i = 0; i < nalpha_; i++) {
-                myCa->pointer()[mu][i] = Ca_->pointer()[mu][i];
-            }
-            for (int i = 0; i < nbeta_; i++) {
-                myCb->pointer()[mu][i] = Cb_->pointer()[mu][i];
-            }
-        }
+        auto myCa = occupied_orbitals(Ca_, nalphapi_);
+        auto myCb = occupied_orbitals(Cb_, nbetapi_);
 
         // push occupied orbitals onto JK object
         std::vector< std::shared_ptr<Matrix> >& C_left  = jk->C_left();
@@ -293,17 +321,20 @@ double PolaritonicUHF::compute_energy() {
             if ( options_.get_bool("QED_USE_RELAXED_ORBITALS") ) {
 
                 // e-n term: 1/2 lambda^2 * 2 de ( dn - <d> )
-                oei->axpy(1.0,scaled_e_n_dipole_squared_);
+                if (oei->symmetry() == scaled_e_n_dipole_squared_->symmetry())
+                    oei->axpy(1.0,scaled_e_n_dipole_squared_);
 
                 // one-electron part of e-e term 
                 oei->axpy(-1.0,quadrupole_scaled_sum_);
 
                 // two-electron part of e-e term (J)
-                double scaled_mu_a = Da_->vector_dot(dipole_scaled_sum_);
-                double scaled_mu_b = Db_->vector_dot(dipole_scaled_sum_);
+                double scaled_mu_a = Da_->symmetry() == dipole_scaled_sum_->symmetry()
+                                             ? Da_->vector_dot(dipole_scaled_sum_) : 0.0;
+                double scaled_mu_b = Db_->symmetry() == dipole_scaled_sum_->symmetry()
+                                             ? Db_->vector_dot(dipole_scaled_sum_) : 0.0;
 
-                jk->J()[0]->axpy(scaled_mu_a,dipole_scaled_sum_);
-                jk->J()[1]->axpy(scaled_mu_b,dipole_scaled_sum_);
+                if (scaled_mu_a != 0.0) jk->J()[0]->axpy(scaled_mu_a,dipole_scaled_sum_);
+                if (scaled_mu_b != 0.0) jk->J()[1]->axpy(scaled_mu_b,dipole_scaled_sum_);
 
                 //Fa_->axpy(scaled_mu_a,dipole_scaled_sum_);
                 //Fa_->axpy(scaled_mu_b,dipole_scaled_sum_);
@@ -314,20 +345,13 @@ double PolaritonicUHF::compute_energy() {
                 // two-electron part of e-e term (K)
 
                 // Kpq += mu_pr * mu_qs * Drs
-                double ** dp  = dipole_scaled_sum_->pointer();
-                double ** dap = Da_->pointer();
-                double ** dbp = Db_->pointer();
-                double ** kap = jk->K()[0]->pointer();
-                double ** kbp = jk->K()[1]->pointer();
-
-                std::shared_ptr<Matrix> tmp (new Matrix(nso_,nso_));
-                double ** tp = tmp->pointer();
-
-                C_DGEMM('n','n',nso_,nso_,nso_,1.0,&(dp[0][0]),nso_,&(dap[0][0]),nso_,0.0,&(tp[0][0]),nso_);
-                C_DGEMM('n','t',nso_,nso_,nso_,1.0,&(tp[0][0]),nso_,&(dp[0][0]),nso_,1.0,&(kap[0][0]),nso_);
-
-                C_DGEMM('n','n',nso_,nso_,nso_,1.0,&(dp[0][0]),nso_,&(dbp[0][0]),nso_,0.0,&(tp[0][0]),nso_);
-                C_DGEMM('n','t',nso_,nso_,nso_,1.0,&(tp[0][0]),nso_,&(dp[0][0]),nso_,1.0,&(kbp[0][0]),nso_);
+                auto tmp = std::make_shared<Matrix>("dipole density", dipole_scaled_sum_->rowspi(),
+                                                    Da_->colspi(),
+                                                    dipole_scaled_sum_->symmetry() ^ Da_->symmetry());
+                tmp->gemm(false, false, 1.0, dipole_scaled_sum_, Da_, 0.0);
+                jk->K()[0]->gemm(false, true, 1.0, tmp, dipole_scaled_sum_, 1.0);
+                tmp->gemm(false, false, 1.0, dipole_scaled_sum_, Db_, 0.0);
+                jk->K()[1]->gemm(false, true, 1.0, tmp, dipole_scaled_sum_, 1.0);
 
             }
         }
@@ -344,8 +368,8 @@ double PolaritonicUHF::compute_energy() {
         Fb_->subtract(jk->K()[1]);
 
         // Construct density from C
-        C_DGEMM('n','t',nso_,nso_,nalpha_,1.0,&(Ca_->pointer()[0][0]),nso_,&(Ca_->pointer()[0][0]),nso_,0.0,&(Da_->pointer()[0][0]),nso_);
-        C_DGEMM('n','t',nso_,nso_,nbeta_,1.0,&(Cb_->pointer()[0][0]),nso_,&(Cb_->pointer()[0][0]),nso_,0.0,&(Db_->pointer()[0][0]),nso_);
+        Da_->gemm(false, true, 1.0, myCa, myCa, 0.0);
+        Db_->gemm(false, true, 1.0, myCb, myCb, 0.0);
 
         // evaluate the current energy, E = D(H+F) + Enuc
         energy_  = enuc_;
@@ -388,9 +412,15 @@ double PolaritonicUHF::compute_energy() {
         gnorm_b = grad_b->rms();
 
         // DIIS extrapolation
-        diis->WriteVector(&(Fprime_a->pointer()[0][0]),&(Fprime_b->pointer()[0][0]));
-        diis->WriteErrorVector(&(grad_a->pointer()[0][0]),&(grad_b->pointer()[0][0]));
-        diis->Extrapolate(&(Fprime_a->pointer()[0][0]),&(Fprime_b->pointer()[0][0]));
+        auto packed_fa = pack_matrix(Fprime_a);
+        auto packed_fb = pack_matrix(Fprime_b);
+        auto packed_ga = pack_matrix(grad_a);
+        auto packed_gb = pack_matrix(grad_b);
+        diis->WriteVector(packed_fa.data(), packed_fb.data());
+        diis->WriteErrorVector(packed_ga.data(), packed_gb.data());
+        diis->Extrapolate(packed_fa.data(), packed_fb.data());
+        unpack_matrix(packed_fa, Fprime_a);
+        unpack_matrix(packed_fb, Fprime_b);
 
         // Diagonalize F' to obtain C'
         Fprime_a->diagonalize(Fevec_a,epsilon_a_,ascending);
@@ -455,24 +485,13 @@ void PolaritonicUHF::compute_s2() {
 
     double dN = 0.0;
 
-    int nbf = S_->colspi()[0];
-    int nmo = Ca_->colspi()[0];
-    int na = nalpha_;
-    int nb = nbeta_;
-
-    auto Ht = std::make_shared<Matrix>("H Temp", nbf, nb);
-    auto Ft = std::make_shared<Matrix>("F Temp", na, nb);
-
-    double** Sp = S_->pointer();
-    double** Cap = Ca_->pointer();
-    double** Cbp = Cb_->pointer();
-    double** Htp = Ht->pointer();
-    double** Ftp = Ft->pointer();
-
-    C_DGEMM('N', 'N', nbf, nb, nbf, 1.0, Sp[0], nbf, Cbp[0], nmo, 0.0, Htp[0], nb);
-    C_DGEMM('T', 'N', na, nb, nbf, 1.0, Cap[0], nmo, Htp[0], nb, 0.0, Ftp[0], nb);
-
-    for (long int ab = 0; ab < (long int)na * nb; ab++) dN += Ftp[0][ab] * Ftp[0][ab];
+    auto Cocc_a = occupied_orbitals(Ca_, nalphapi_);
+    auto Cocc_b = occupied_orbitals(Cb_, nbetapi_);
+    auto Ht = std::make_shared<Matrix>("S Cb", nsopi_, nbetapi_);
+    auto Ft = std::make_shared<Matrix>("Ca^T S Cb", nalphapi_, nbetapi_);
+    Ht->gemm(false, false, 1.0, S_, Cocc_b, 0.0);
+    Ft->gemm(true, false, 1.0, Cocc_a, Ht, 0.0);
+    dN = Ft->vector_dot(Ft);
 
     double s2 = s2_expected + nbeta_ - dN;
 
